@@ -72,10 +72,67 @@ final class Inkling2ShortConvolution: Module {
     }
 
     func callAsFunction(_ x: MLXArray, cache: ArraysCache?, index: Int) -> MLXArray {
+        if let cache, size == 4,
+            let (output, history) = inkling2FusedShortConvolution(
+                x, weight: conv1d.weight, history: cache[index])
+        {
+            cache[index] = history
+            return output
+        }
         let window = inkling2ConvolutionWindow(x, size: size, cache: cache, index: index)
         let out = conv1d(window.asType(conv1d.weight.dtype)).asType(.float32)
         return ((out + x.asType(.float32)) / sqrt(Float(size + 1))).asType(x.dtype)
     }
+}
+
+// Adapted from Neywa-Labs/mlx-vlm#2796. Portions copyright © 2025 Prince Canuma (MIT; see LICENSE).
+private let inkling2ShortConvolutionKernel = MLXFast.metalKernel(
+    name: "inkling2_short_convolution",
+    inputNames: ["x", "weight", "history"], outputNames: ["out", "next_history"],
+    source: """
+        uint i = thread_position_in_grid.x;
+        int length = x_shape[1], channels = x_shape[2];
+        if (i >= x_shape[0] * length * channels) return;
+        int c = i % channels, t = (i / channels) % length, b = i / (channels * length);
+        int x_base = b * x_strides[0] + c * x_strides[2];
+        int h_base = b * history_strides[0] + c * history_strides[2];
+        int w_base = c * weight_strides[0];
+        float sum = 0;
+        for (int j = 0; j < 4; ++j) {
+            int p = t + j - 3;
+            T sample = p < 0 ? T(history[h_base + (p + 3) * history_strides[1]])
+                : T(x[x_base + p * x_strides[1]]);
+            sum = fma(float(sample), float(weight[w_base + j * weight_strides[1]]), sum);
+        }
+        // Conv1d rounds to the weight dtype before the residual addition.
+        out[i] = U((float(T(sum)) + float(x[x_base + t * x_strides[1]])) / 2.23606797749979f);
+        if (t == 0) {
+            for (int j = 0; j < 3; ++j) {
+                int p = length + j - 3;
+                next_history[(b * 3 + j) * channels + c] = p < 0
+                    ? float(history[h_base + (p + 3) * history_strides[1]])
+                    : float(x[x_base + p * x_strides[1]]);
+            }
+        }
+        """,
+    ensureRowContiguous: false)
+
+private func inkling2FusedShortConvolution(_ x: MLXArray, weight: MLXArray, history: MLXArray?)
+    -> (MLXArray, MLXArray)?
+{
+    guard Device.defaultDevice().deviceType == .gpu,
+        weight.dtype == .bfloat16, x.dtype == .bfloat16 || x.dtype == .float32,
+        (1 ... 4).contains(x.dim(0)), (1 ... 8).contains(x.dim(1)),
+        x.dim(2) > 0, x.dim(2).isMultiple(of: 128)
+    else { return nil }
+    let historyShape = [x.dim(0), 3, x.dim(2)]
+    if let history, history.dtype != .float32 || history.shape != historyShape { return nil }
+    let history = history ?? MLXArray.zeros(historyShape)
+    let result = inkling2ShortConvolutionKernel(
+        [x, weight, history], template: [("T", weight.dtype), ("U", x.dtype)],
+        grid: (x.size, 1, 1), threadGroup: (256, 1, 1),
+        outputShapes: [x.shape, historyShape], outputDTypes: [x.dtype, .float32])
+    return (result[0], result[1])
 }
 
 private func inkling2ConvolutionWindow(_ x: MLXArray, size: Int, cache: ArraysCache?, index: Int)

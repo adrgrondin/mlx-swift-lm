@@ -10,6 +10,60 @@ import Testing
 
 @Suite(.serialized)
 struct Inkling2Tests {
+    @Test(arguments: [DType.bfloat16, .float32])
+    func fusedShortConvolutionPreservesOutputAndHistory(dtype: DType) throws {
+        try Device.withDefaultDevice(.gpu) {
+            let conv = Inkling2ShortConvolution(128, size: 4)
+            conv.apply { $0.asType(.bfloat16) }
+            let lengths = [1, 2, 5, 8, 9, 1]
+            let tokenCount = lengths.reduce(0, +)
+            let values = (0 ..< 2 * 128 * tokenCount).map { i -> Float in
+                let value = (i * 13) % 101 - 50
+                return Float(value) / 24
+            }
+            let x = MLXArray(values).asType(dtype).reshaped(2, 128, tokenCount).transposed(0, 2, 1)
+            let reference = conv(x, cache: nil, index: 0).asType(.float32)
+            let paddedInput = concatenated(
+                [MLXArray.zeros([2, 3, 128]), x.asType(.float32)], axis: 1)
+            let cache = ArraysCache(size: 1)
+            var start = 0
+            for length in lengths {
+                let end = start + length
+                let output = conv(x[0..., start ..< end, 0...], cache: cache, index: 0)
+                // Inspect the graph before evaluation removes its primitives.
+                let usesMetalKernel = graphDescription([output]).contains("CustomKernel")
+                #expect(usesMetalKernel == (length <= 8), "Unexpected path for \(length) tokens")
+                #expect(output.dtype == dtype)
+                #expect(
+                    allClose(
+                        output.asType(.float32), reference[0..., start ..< end, 0...],
+                        rtol: 0, atol: 0.008
+                    ).item(Bool.self))
+                let history = try #require(cache[0])
+                #expect(history.dtype == .float32)
+                #expect(
+                    arrayEqual(history, paddedInput[0..., end ..< end + 3, 0...]).item(Bool.self))
+                start = end
+            }
+        }
+    }
+
+    @Test func fusedShortConvolutionRoundsToBF16BeforeAddingResidual() {
+        Device.withDefaultDevice(.gpu) {
+            let conv = Inkling2ShortConvolution(128, size: 4)
+            let taps = MLXArray([Float(0), 0, 0, 129.0 / 128]).reshaped(1, 4, 1)
+            let weight = broadcast(taps.asType(.bfloat16), to: [128, 4, 1])
+            conv.conv1d.update(parameters: .unflattened(["weight": weight]))
+
+            let input: Float = 1.25
+            let x = MLXArray.full([1, 1, 128], values: MLXArray(input), dtype: .float32)
+            let output = conv(x, cache: ArraysCache(size: 1), index: 0)
+            // In BF16, 1.25 * (129 / 128) rounds to 161 / 128.
+            let expected = (Float(161) / 128 + input) / sqrt(Float(5))
+            #expect(allClose(output, expected, rtol: 0, atol: 1e-6).item(Bool.self))
+        }
+    }
+
     private func tinyModel(fullHeadDim: Int = 16) throws -> Inkling2 {
         let json = """
             {

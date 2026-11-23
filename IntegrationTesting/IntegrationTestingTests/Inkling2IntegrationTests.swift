@@ -13,6 +13,46 @@ import Tokenizers
     .serialized, .enabled(if: ProcessInfo.processInfo.environment["MLX_INKLING2_CHECKPOINT"] != nil)
 )
 struct Inkling2IntegrationTests {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MLX_INKLING2_BENCHMARK"] == "1"))
+    func benchmarkPublishedCheckpointDecode() async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["MLX_INKLING2_CHECKPOINT"])
+        let context = try await VLMModelFactory.shared.load(
+            from: URL(filePath: path), using: DirectLoader())
+        let text =
+            "An observatory measures starlight, records the time, and compares the result with earlier observations. "
+        let sample = context.tokenizer.encode(
+            text: String(repeating: text, count: 512), addSpecialTokens: false)
+        let maxTokens = 96
+        let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0)
+        for count in [512, 2048, 4096] {
+            try #require(sample.count >= count)
+            for run in 0 ... 3 {
+                let input = LMInput(tokens: MLXArray(Array(sample.prefix(count))))
+                Memory.peakMemory = 0
+                let clock = ContinuousClock()
+                let start = clock.now
+                var iterator = try TokenIterator(
+                    input: input, model: context.model, parameters: parameters)
+                let prefill = start.duration(to: clock.now).components
+                let next = iterator.next()
+                let first = try #require(next)
+                let firstToken = clock.now
+                var tokens = [first]
+                while let token = iterator.next() { tokens.append(token) }
+                // Time delivered tokens, then drain the iterator's extra lookahead.
+                let elapsed = firstToken.duration(to: clock.now).components
+                Stream.gpu.synchronize()
+                try #require(tokens.count == maxTokens)
+                let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                let prefillSeconds = Double(prefill.seconds) + Double(prefill.attoseconds) / 1e18
+                let fingerprint = tokens.reduce(UInt64(0)) { ($0 &* 16_777_619) ^ UInt64($1) }
+                print(
+                    "INKLING_BENCH context=\(count) run=\(run) decode_tps=\(Double(maxTokens - 1) / seconds) prefill_tps=\(Double(count) / prefillSeconds) peak_bytes=\(Memory.peakMemory) tokens=\(fingerprint)"
+                )
+            }
+        }
+    }
+
     @Test func chatSeparatesReasoningFromAnswerAndDecodesWithAffineCache() async throws {
         let path = try #require(ProcessInfo.processInfo.environment["MLX_INKLING2_CHECKPOINT"])
         let container = try await VLMModelFactory.shared.loadContainer(

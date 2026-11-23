@@ -110,6 +110,13 @@ merge grid. Images already within the budget are not resized by the cap.
 Inkling supports bounded KV caches with a retained prefix. Affine KV-cache
 quantization compresses eligible full-attention layers; decode materializes their
 keys and values because Inkling's per-query attention sinks need dense attention.
+Cached short GPU steps fuse static BF16 convolution and its cache update. Longer
+steps, dynamic convolutions, and CPU execution use the reference operations.
+
+To run the checkpoint decode benchmark, set `MLX_INKLING2_CHECKPOINT` to the
+local model directory and `MLX_INKLING2_BENCHMARK=1` in the integration test
+environment. Run `Inkling2IntegrationTests/benchmarkPublishedCheckpointDecode()`
+in Release with `ENABLE_TESTABILITY=YES`.
 
 This port targets the published MLX conversion. Raw training checkpoints, video,
 audio, and DSpark are not supported. Prefill uses the reference relative-attention
