@@ -72,7 +72,7 @@ final class Inkling2ShortConvolution: Module {
     }
 
     func callAsFunction(_ x: MLXArray, cache: ArraysCache?, index: Int) -> MLXArray {
-        if let cache, size == 4,
+        if !training, let cache, size == 4,
             let (output, history) = inkling2FusedShortConvolution(
                 x, weight: conv1d.weight, history: cache[index])
         {
@@ -197,6 +197,61 @@ final class Inkling2Clip: Module {
     }
 }
 
+// Adapted from Neywa-Labs/mlx-vlm#2797. Portions copyright © 2025 Prince Canuma (MIT; see LICENSE).
+// Copyright © 2026 Neywa Labs Inc, Abdur Rahim
+private let inkling2PrepareAttentionHeads = MLXFast.metalKernel(
+    name: "inkling2_prepare_attention_heads",
+    inputNames: ["q", "k", "v", "r", "q_scale", "r_scale", "params"],
+    outputNames: ["qo", "ko", "vo", "ro"],
+    source: """
+        // One SIMD group per head and token. MLX makes the inputs row-contiguous.
+        const uint lane = thread_index_in_simdgroup;
+        const uint heads = q_shape[2], kv_heads = k_shape[2];
+        const uint slot = threadgroup_position_in_grid.y;
+        const uint row = threadgroup_position_in_grid.z;
+        if (slot >= heads + 2 * kv_heads) {
+            if (lane >= 16) return;
+            const uint head = slot - heads - 2 * kv_heads;
+            const uint base = (row * heads + head) * 16;
+            // Match MLX's sequential reduction for a 16-element head.
+            float sum = 0, own = 0;
+            for (uint i = 0; i < 16; ++i) {
+                float x = float(r[base + i]) * float(r_scale[head * 16 + i]);
+                const float square = x * x;
+                sum += square;
+                if (i == lane) own = x;
+            }
+            float ratio = params[1] / (metal::precise::sqrt(sum) + 1e-6f);
+            ro[base + lane] = bfloat16_t(own * (ratio > 1.0f ? 1.0f : ratio));
+            return;
+        }
+        const bool query = slot < heads;
+        const bool value = slot >= heads + kv_heads;
+        const uint head = query ? slot : slot - heads - (value ? kv_heads : 0);
+        const uint offset = head * 128 + lane * 4;
+        const uint base = row * (query ? heads : kv_heads) * 128 + offset;
+        auto input = query ? q : (value ? v : k);
+        auto output = query ? qo : (value ? vo : ko);
+        // Match MLX's 128-element reduction and round each square to FP32.
+        float xs[4], sum = 0;
+        for (uint i = 0; i < 4; ++i) {
+            xs[i] = float(input[base + i]);
+            if (query) xs[i] *= float(q_scale[offset + i]);
+            const float square = xs[i] * xs[i];
+            sum += square;
+        }
+        sum = simd_sum(sum);
+        float factor;
+        if (value) {
+            factor = metal::precise::rsqrt(sum / 128.0f + params[2]);
+        } else {
+            float ratio = params[0] / (metal::precise::sqrt(sum) + 1e-6f);
+            // Unlike fmin, this propagates a NaN norm like MLX minimum.
+            factor = ratio > 1.0f ? 1.0f : ratio;
+        }
+        for (uint i = 0; i < 4; ++i) output[base + i] = bfloat16_t(xs[i] * factor);
+        """)
+
 final class Inkling2RelativeLogits: Module {
     let proj: MLXArray
 
@@ -226,8 +281,13 @@ final class Inkling2Attention: Module {
     let window: Int
     let extent: Int
 
+    // These constants are not checkpoint parameters.
+    private struct HeadParameters { let array: MLXArray }
+    private let headParameters: HeadParameters
+
     init(_ c: Inkling2Configuration.Text, sliding: Bool) {
         self.c = c
+        headParameters = HeadParameters(array: MLXArray([c.qkClip, c.relativeClip, c.normEps]))
         heads = sliding ? c.slidingHeads : c.numHeads
         kvHeads = sliding ? c.slidingKVHeads : c.kvHeads
         headDim = sliding ? c.slidingHeadDim : c.headDim
@@ -257,6 +317,27 @@ final class Inkling2Attention: Module {
         _relative.wrappedValue = Inkling2RelativeLogits(c.relativeDim, extent: extent)
     }
 
+    func prepareHeads(
+        _ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ r: MLXArray, cached: Bool
+    ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray, relative: MLXArray) {
+        if !training, cached, q.dim(0) == 1, (1 ... 8).contains(q.dim(1)),
+            headDim == 128, c.relativeDim == 16,
+            Device.defaultDevice().deviceType == .gpu,
+            [q, k, v, r, qClip.scale, rClip.scale].allSatisfy({ $0.dtype == .bfloat16 })
+        {
+            let result = inkling2PrepareAttentionHeads(
+                [q, k, v, r, qClip.scale, rClip.scale, headParameters.array],
+                grid: (32, 2 * (heads + kvHeads), q.dim(1)), threadGroup: (32, 1, 1),
+                outputShapes: [q.shape, k.shape, v.shape, r.shape],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+            return (result[0], result[1], result[2], result[3])
+        }
+        return (
+            qClip(q), Inkling2Clip.clip(k, threshold: c.qkClip),
+            inkling2RMS(v, eps: c.normEps).asType(v.dtype), rClip(r)
+        )
+    }
+
     func callAsFunction(
         _ qInput: MLXArray, _ kInput: MLXArray, _ vInput: MLXArray, cache: CacheList?
     ) -> MLXArray {
@@ -264,8 +345,8 @@ final class Inkling2Attention: Module {
         let conv = cache?[1] as? ArraysCache
         let (b, length) = (qInput.dim(0), qInput.dim(1))
         let offset = kv?.offset ?? 0
-        var queries = qClip(q(qInput).reshaped(b, length, heads, headDim))
-        var rel = rClip(r(qInput).reshaped(b, length, heads, c.relativeDim))
+        let queryProjection = q(qInput).reshaped(b, length, heads, headDim)
+        let relativeProjection = r(qInput).reshaped(b, length, heads, c.relativeDim)
         var keys = k(kInput)
         var values = v(vInput)
         if window > 0 {
@@ -276,17 +357,22 @@ final class Inkling2Attention: Module {
                 keys, input: kInput, cache: conv, index: 0)
             values = (vConv as! Inkling2DynamicConvolution)(
                 values, input: vInput, cache: conv, index: 1)
+        }
+        var prepared = prepareHeads(
+            queryProjection, keys.reshaped(b, length, kvHeads, headDim),
+            values.reshaped(b, length, kvHeads, headDim), relativeProjection, cached: kv != nil)
+        if window <= 0 {
             let positions = MLXArray((offset + 1) ... (offset + length)).asType(.float32)
             let tau = (1 + c.logScalingAlpha * log(maximum(positions / c.logScalingFloor, 1)))
                 .reshaped(length, 1, 1)
-            queries = (queries.asType(.float32) * tau).asType(queries.dtype)
-            rel = (rel.asType(.float32) * tau).asType(rel.dtype)
+            prepared.queries = (prepared.queries.asType(.float32) * tau).asType(
+                prepared.queries.dtype)
+            prepared.relative =
+                (prepared.relative.asType(.float32) * tau).asType(prepared.relative.dtype)
         }
-        queries = queries.transposed(0, 2, 1, 3)
-        keys = Inkling2Clip.clip(keys.reshaped(b, length, kvHeads, headDim), threshold: c.qkClip)
-            .transposed(0, 2, 1, 3)
-        values = inkling2RMS(values.reshaped(b, length, kvHeads, headDim), eps: c.normEps)
-            .asType(values.dtype).transposed(0, 2, 1, 3)
+        let queries = prepared.queries.transposed(0, 2, 1, 3)
+        keys = prepared.keys.transposed(0, 2, 1, 3)
+        values = prepared.values.transposed(0, 2, 1, 3)
         let cacheState = AttentionKVState.update(keys: keys, values: values, cache: kv)
         let rotating = kv as? RotatingKVCache
         switch cacheState {
@@ -304,7 +390,7 @@ final class Inkling2Attention: Module {
         case .native(let cache, _):
             (keys, values) = cache.currentKeyValues()!
         }
-        let bias = relative(rel).transposed(0, 2, 1, 3)
+        let bias = relative(prepared.relative).transposed(0, 2, 1, 3)
         let out = attend(
             queries, keys, values, bias: bias, sinks: sink(qInput), offset: offset,
             capacity: rotating?.maxSize, keep: rotating?.keepCount ?? 0)

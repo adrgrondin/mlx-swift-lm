@@ -14,6 +14,7 @@ struct Inkling2Tests {
     func fusedShortConvolutionPreservesOutputAndHistory(dtype: DType) throws {
         try Device.withDefaultDevice(.gpu) {
             let conv = Inkling2ShortConvolution(128, size: 4)
+            conv.train(false)
             conv.apply { $0.asType(.bfloat16) }
             let lengths = [1, 2, 5, 8, 9, 1]
             let tokenCount = lengths.reduce(0, +)
@@ -51,6 +52,7 @@ struct Inkling2Tests {
     @Test func fusedShortConvolutionRoundsToBF16BeforeAddingResidual() {
         Device.withDefaultDevice(.gpu) {
             let conv = Inkling2ShortConvolution(128, size: 4)
+            conv.train(false)
             let taps = MLXArray([Float(0), 0, 0, 129.0 / 128]).reshaped(1, 4, 1)
             let weight = broadcast(taps.asType(.bfloat16), to: [128, 4, 1])
             conv.conv1d.update(parameters: .unflattened(["weight": weight]))
@@ -64,18 +66,103 @@ struct Inkling2Tests {
         }
     }
 
-    private func tinyModel(fullHeadDim: Int = 16) throws -> Inkling2 {
+    @Test(arguments: [1, 8, 9], [Float(1), 0.25])
+    func fusedAttentionHeadPreparationMatchesReference(length: Int, magnitude: Float) throws {
+        try Device.withDefaultDevice(.gpu) {
+            let model = try tinyModel(fullHeadDim: 128, relativeDim: 16)
+            let attention = Inkling2Attention(model.configuration.text, sliding: false)
+            attention.train(false)
+            func tensor(_ salt: Int, _ shape: [Int], magnitude: Float = 1) -> MLXArray {
+                let count = shape.reduce(1, *)
+                let samples = (0 ..< count).map { i -> Float in
+                    let value = (i * 29 + i / 17 * 13 + salt) % 137 - 68
+                    return Float(value) / 64 * magnitude
+                }
+                return MLXArray(samples).asType(.bfloat16).reshaped(shape)
+            }
+            let queryScale = tensor(3, [4, 128]) + 1.5
+            let relativeScale = tensor(7, [4, 16]) + 1.5
+            attention.qClip.update(parameters: .unflattened(["scale": queryScale]))
+            attention.rClip.update(parameters: .unflattened(["scale": relativeScale]))
+            // Vary the inputs, not the learned scales, to cover both sides of the clip.
+            let q = tensor(17, [1, 4, length, 128], magnitude: magnitude).transposed(0, 2, 1, 3)
+            let k = tensor(29, [1, length, 2, 128], magnitude: magnitude)
+            let v = tensor(41, [1, length, 2, 128], magnitude: magnitude)
+            let r = tensor(53, [1, length, 4, 16], magnitude: magnitude)
+            let actual = attention.prepareHeads(q, k, v, r, cached: true)
+            let reference = attention.prepareHeads(q, k, v, r, cached: false)
+            let outputs = [actual.queries, actual.keys, actual.values, actual.relative]
+            #expect(graphDescription(outputs).contains("CustomKernel") == (length <= 8))
+            let expected = [
+                reference.queries, reference.keys, reference.values, reference.relative,
+            ]
+            for (index, (output, reference)) in zip(outputs, expected).enumerated() {
+                #expect(output.dtype == .bfloat16)
+                #expect(arrayEqual(output, reference).item(Bool.self), "Head output \(index)")
+            }
+        }
+    }
+
+    // The full attention graph can overflow a worker thread's stack.
+    @MainActor
+    @Test func cachedAttentionSelectsHeadPreparationKernel() throws {
+        try Device.withDefaultDevice(.gpu) {
+            let model = try tinyModel(fullHeadDim: 128, relativeDim: 16)
+            let config = model.configuration.text
+            let attention = Inkling2Attention(config, sliding: false)
+            attention.train(false)
+            attention.apply { $0.asType(.bfloat16) }
+            let x = MLXArray.ones([1, 1, config.hiddenSize], dtype: .bfloat16)
+            let cache = CacheList(KVCacheSimple(), ArraysCache(size: 4))
+            let output = attention(x, x, x, cache: cache)
+            #expect(graphDescription([output]).contains("CustomKernel"))
+            let reference = attention(x, x, x, cache: nil)
+            #expect(!graphDescription([reference]).contains("CustomKernel"))
+            #expect(arrayEqual(output, reference).item(Bool.self))
+        }
+    }
+
+    // MLX's backward pass over cached attention needs the main thread's larger stack.
+    @MainActor
+    @Test(arguments: [false, true])
+    func cachedAttentionSupportsGradientsInTrainingMode(sliding: Bool) throws {
+        try Device.withDefaultDevice(.gpu) {
+            let model = try tinyModel(
+                fullHeadDim: 128, slidingHeadDim: 128, relativeDim: 16, convSize: 4)
+            let config = model.configuration.text
+            let attention = Inkling2Attention(config, sliding: sliding)
+            attention.train(true)
+            attention.apply { $0.asType(.bfloat16) }
+            let x = MLXArray.ones([1, 1, config.hiddenSize], dtype: .bfloat16)
+            func loss(_ input: MLXArray) -> MLXArray {
+                let kv: any KVCache =
+                    sliding ? RotatingKVCache(maxSize: config.slidingWindow) : KVCacheSimple()
+                let cache = CacheList(kv, ArraysCache(size: 4))
+                return attention(input, input, input, cache: cache).asType(.float32).sum()
+            }
+
+            // Check dispatch first: CustomKernel aborts when MLX tries to differentiate it.
+            let output = loss(x)
+            try #require(!graphDescription([output]).contains("CustomKernel"))
+            let gradient = MLX.grad(loss)(x)
+            #expect(all(isFinite(gradient)).item(Bool.self))
+        }
+    }
+
+    private func tinyModel(
+        fullHeadDim: Int = 16, slidingHeadDim: Int = 16, relativeDim: Int = 4, convSize: Int = 3
+    ) throws -> Inkling2 {
         let json = """
             {
               "text_config": {
                 "hidden_size": 32, "num_hidden_layers": 4,
                 "vocab_size": 64, "unpadded_vocab_size": 60,
                 "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": \(fullHeadDim),
-                "swa_num_attention_heads": 4, "swa_num_key_value_heads": 2, "swa_head_dim": 16,
-                "sliding_window_size": 4, "local_layer_ids": [0, 1, 3], "d_rel": 4,
+                "swa_num_attention_heads": 4, "swa_num_key_value_heads": 2, "swa_head_dim": \(slidingHeadDim),
+                "sliding_window_size": 4, "local_layer_ids": [0, 1, 3], "d_rel": \(relativeDim),
                 "rel_extent": 3, "log_scaling_n_floor": 4, "log_scaling_alpha": 0.1,
                 "rms_norm_eps": 1e-6, "qk_l2_clip_threshold": 5.0, "rel_l2_clip_threshold": 2.0,
-                "sconv_kernel_size": 3, "n_layers_per_attn_res_block": 1,
+                "sconv_kernel_size": \(convSize), "n_layers_per_attn_res_block": 1,
                 "n_routed_experts": 4, "num_experts_per_tok": 2, "intermediate_size": 32,
                 "mlp_gate_softcap": 4.0, "mlp_up_softcap": 25.0, "route_scale": 8.0,
                 "final_logit_softcapping": 30.0,
