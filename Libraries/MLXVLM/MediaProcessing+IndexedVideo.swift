@@ -2,44 +2,52 @@
 
 import AVFoundation
 import CoreImage
+import MLX
 import MLXLMCommon
 
 extension MediaProcessing {
     struct IndexedVideoFrames {
-        let images: [CIImage]
+        let frames: [MLXArray]
         let seconds: [Double]
     }
 
-    /// Samples source-frame indices rather than duration endpoints. Compressed samples are
-    /// scanned for presentation times before decoding only the selected images.
+    /// Selects source-frame indices and processes each selected image before decoding the next.
     static func indexedVideoFrames(
         _ video: UserInput.Video,
-        indices: (Int, Double) throws -> [Int]
+        indices: (Int, Double) throws -> [Int],
+        processFrame: (CIImage, Int) throws -> MLXArray
     ) async throws -> IndexedVideoFrames {
         switch video.source {
         case .frames(let frames):
-            guard !frames.isEmpty else { throw VLMError.processing("Video contains no frames") }
+            guard let first = frames.first, let last = frames.last else {
+                throw VLMError.processing("Video contains no frames")
+            }
             let times = frames.map { $0.timeStamp.seconds }
-            guard times.allSatisfy({ $0.isFinite }),
+            guard times.allSatisfy(\.isFinite),
                 zip(times, times.dropFirst()).allSatisfy({ $0 < $1 })
             else {
                 throw VLMError.processing("Video timestamps must be finite and increasing")
             }
-            let fps = frames.count > 1 ? Double(frames.count - 1) / (times.last! - times[0]) : 24
+            let duration = CMTimeSubtract(last.timeStamp, first.timeStamp).seconds
+            let fps = frames.count > 1 ? Double(frames.count - 1) / duration : 24
             let selected = try indices(frames.count, fps)
-            return IndexedVideoFrames(
-                images: try selected.map { try frames[$0].image.asCIImage() },
-                seconds: selected.map { times[$0] })
+            let processed = try selected.map { index in
+                try Task.checkCancellation()
+                return try processFrame(frames[index].image.asCIImage(), selected.count)
+            }
+            return IndexedVideoFrames(frames: processed, seconds: selected.map { times[$0] })
         case .url(let url):
-            return try await indexedAssetFrames(AVURLAsset(url: url), indices: indices)
+            return try await indexedAssetFrames(
+                AVURLAsset(url: url), indices: indices, processFrame: processFrame)
         case .avAsset(let asset):
-            return try await indexedAssetFrames(asset, indices: indices)
+            return try await indexedAssetFrames(asset, indices: indices, processFrame: processFrame)
         }
     }
 
     private static func indexedAssetFrames(
         _ asset: AVAsset,
-        indices: (Int, Double) throws -> [Int]
+        indices: (Int, Double) throws -> [Int],
+        processFrame: (CIImage, Int) throws -> MLXArray
     ) async throws -> IndexedVideoFrames {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw VLMError.noVideoTrackFound
@@ -63,9 +71,6 @@ extension MediaProcessing {
         times.sort { CMTimeCompare($0, $1) < 0 }
         guard !times.isEmpty else { throw VLMError.processing("Video contains no frames") }
         let sourceFPS = nominalFPS > 0 ? Double(nominalFPS) : Double(times.count) / duration.seconds
-        guard sourceFPS.isFinite, sourceFPS > 0 else {
-            throw VLMError.processing("Invalid source video FPS")
-        }
         // Match the released processor's normalization of container FPS metadata.
         let fps = (sourceFPS * 1e6).rounded(.toNearestOrEven) / 1e6
         let selected = try indices(times.count, fps)
@@ -73,15 +78,15 @@ extension MediaProcessing {
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
-        var images: [CIImage] = []
+        var frames: [MLXArray] = []
         for index in selected {
             try Task.checkCancellation()
             let result = try await generator.image(at: times[index])
-            images.append(
-                CIImage(
-                    cgImage: result.image,
-                    options: [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!]))
+            let image = CIImage(
+                cgImage: result.image,
+                options: [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
+            frames.append(try processFrame(image, selected.count))
         }
-        return IndexedVideoFrames(images: images, seconds: selected.map { Double($0) / fps })
+        return IndexedVideoFrames(frames: frames, seconds: selected.map { Double($0) / fps })
     }
 }

@@ -125,6 +125,16 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// Example: `<atem:function_calls><atem:invoke name="f">...</atem:invoke></atem:function_calls>`
     case atem
 
+    /// Inkling 2's message frames, with JSON tool calls in their own frame.
+    ///
+    /// Like ``gptOSS`` this selects a token-level response protocol: thinking, text and tool
+    /// calls each arrive in a `<|message_model|>` frame.
+    /// Example: `<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{}}<|end_message|>`
+    case inkling
+
+    /// The fork's original name for the Inkling response format.
+    public static var inkling2: Self { .inkling }
+
     /// Mistral V11+ format with [TOOL_CALLS] and [ARGS] delimiters.
     /// Example: `[TOOL_CALLS]get_weather [ARGS]{"location": "Tokyo"}`
     case mistral
@@ -141,8 +151,17 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// Example: `<|channel|>commentary to=functions.get_weather<|message|>{"location": "Tokyo"}<|call|>`
     case gptOSS = "gpt_oss"
 
-    /// Inkling 2 assistant frames with a named JSON invocation channel.
-    case inkling2
+    /// Accepts the fork's legacy `inkling2` spelling. Serialization writes `inkling`.
+    public init?(rawValue: String) {
+        if rawValue == "inkling2" {
+            self = .inkling
+        } else {
+            guard let format = Self.allCases.first(where: { $0.rawValue == rawValue }) else {
+                return nil
+            }
+            self = format
+        }
+    }
 
     // MARK: - Factory Methods
 
@@ -150,8 +169,6 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// - Returns: A parser instance configured for this format
     public func createParser() -> any ToolCallParser {
         switch self {
-        case .inkling2:
-            return Inkling2ToolCallParser()
         case .json:
             return JSONToolCallParser(
                 startTag: "<tool_call>", endTag: "</tool_call>", supportsBareJSON: true)
@@ -179,6 +196,8 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             return MiniCPM5ToolCallParser()
         case .atem:
             return ATEMToolCallParser()
+        case .inkling:
+            return InklingToolCallParser()
         case .mistral:
             return MistralToolCallParser()
         case .llama3:
@@ -208,14 +227,14 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     ) -> any TokenStreamDecoder {
         if let decoder = makeProtocolTokenStreamDecoder(
             tokenizer: tokenizer, tools: tools, stopStrings: stopStrings,
-            toolCallPolicy: toolCallPolicy, reasoning: reasoning)
+            toolCallPolicy: toolCallPolicy)
         {
             return decoder
         }
+        // Without Inkling's frame controls, the fallback may stream text but must not emit calls.
         return StandardTokenStreamDecoder(
-            tokenizer: tokenizer, format: self, tools: tools, stopStrings: stopStrings,
-            toolCallPolicy: toolCallPolicy, reasoning: reasoning,
-            parsesToolCalls: self != .inkling2)
+            tokenizer: tokenizer, format: self, tools: self == .inkling ? [] : tools,
+            stopStrings: stopStrings, toolCallPolicy: toolCallPolicy, reasoning: reasoning)
     }
 
     /// Builds a decoder only for formats which own a framed token protocol.
@@ -226,15 +245,9 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         tokenizer: any Tokenizer,
         tools: [[String: any Sendable]]?,
         stopStrings: Set<String>,
-        toolCallPolicy: ToolCallPolicy = .init(),
-        reasoning: (config: ReasoningConfig, primedInside: Bool)? = nil
+        toolCallPolicy: ToolCallPolicy = .init()
     ) -> (any TokenStreamDecoder)? {
         switch self {
-        case .inkling2:
-            return Inkling2StreamDecoder(
-                tokenizer: tokenizer, tools: tools, stopStrings: stopStrings,
-                policy: toolCallPolicy, reasoning: reasoning)
-
         case .gptOSS:
             return HarmonyStreamAdapter(
                 tokenizer: tokenizer, tools: tools, stopStrings: stopStrings,
@@ -242,6 +255,11 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
 
         case .atem:
             return OnyxStreamAdapter(
+                tokenizer: tokenizer, tools: tools, stopStrings: stopStrings,
+                toolCallPolicy: toolCallPolicy)
+
+        case .inkling:
+            return InklingStreamAdapter(
                 tokenizer: tokenizer, tools: tools, stopStrings: stopStrings,
                 toolCallPolicy: toolCallPolicy)
 
@@ -268,7 +286,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         case .atem:
             return OnyxToolRestartRule(tokenizer: tokenizer).map { [$0] } ?? []
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .mistral, .llama3, .inkling2:
+            .miniCPM5, .mistral, .llama3, .inkling:
             return []
         }
     }
@@ -282,14 +300,14 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             messages.count {
                 $0.role == .assistant && $0.tool?.calls?.isEmpty == false
             }
-        case .atem:
+        case .atem, .inkling:
             messages.reduce(into: 0) { count, message in
                 if message.role == .assistant {
                     count += message.tool?.calls?.count ?? 0
                 }
             }
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .miniCPM5, .mistral, .llama3, .inkling2:
+            .miniCPM5, .mistral, .llama3:
             0
         }
     }

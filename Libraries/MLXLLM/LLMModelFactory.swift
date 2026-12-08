@@ -79,6 +79,7 @@ public enum LLMTypeRegistry {
         "qwen3_8": create(Qwen35Configuration.self, Qwen35Model.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
         "qwen3_8_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
+        "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
         "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
         "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),
@@ -126,6 +127,7 @@ public enum LLMTypeRegistry {
         "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),
         "nemotron_labs_diffusion": create(
             NemotronLabsDiffusionConfiguration.self, NemotronLabsDiffusionModel.init),
+        "ricursive": create(RicursiveConfiguration.self, RicursiveModel.init),
     ])
 }
 
@@ -841,7 +843,8 @@ public final class LLMModelFactory: GenericModelFactory {
             modelDirectory: modelDirectory, model: model,
             perLayerQuantization: baseConfig.perLayerQuantization,
             weightFileSelection: configuration.weightFileSelection,
-            excludedComponents: configuration.excludedComponents)
+            excludedComponents: configuration.excludedComponents,
+            embeddingStorage: configuration.embeddingStorage)
 
         let tokenizer = try await tokenizerTask
 
@@ -870,7 +873,8 @@ public final class LLMModelFactory: GenericModelFactory {
             toolCallFormat: mutableConfiguration.toolCallFormat,
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig)
+            generationConfig: mutableConfiguration.generationConfig,
+            embeddingStorage: configuration.embeddingStorage)
 
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,
@@ -886,5 +890,9 @@ public final class LLMModelFactory: GenericModelFactory {
 public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
     public static func modelFactory() -> (any MLXLMCommon.ModelFactory)? {
         LLMModelFactory.shared
+    }
+
+    public static func drafters() -> [any MTPDrafterArchitecture.Type] {
+        [Qwen35MTPDraftModel.self, LFM2DSparkDraftModel.self]
     }
 }

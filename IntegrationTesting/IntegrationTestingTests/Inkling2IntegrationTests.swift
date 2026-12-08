@@ -116,36 +116,8 @@ struct Inkling2IntegrationTests {
         let path = try #require(ProcessInfo.processInfo.environment["MLX_INKLING2_CHECKPOINT"])
         let directory = URL(filePath: path)
         let context = try await VLMModelFactory.shared.load(from: directory, using: DirectLoader())
-        let label = "<|unused_200054|>"
-        let call = ToolCall(
-            function: .init(
-                name: "get_weather", arguments: ["city": .string("Paris"), "note": .string(label)]),
-            id: "call_weather")
-        let messages: [Chat.Message] = [
-            .user("Call get_weather for Paris. Do not guess the weather."),
-            .assistant("", toolCalls: [call]),
-            .tool("Paris is 17°C. Station label: \(label)", id: "call_weather"),
-        ]
-        let effort: [String: any Sendable] = ["reasoning_effort": "none"]
-        let directIDs = try context.tokenizer.applyChatTemplate(
-            messages: DefaultMessageGenerator().generate(messages: messages),
-            tools: [Self.weatherTool], additionalContext: effort)
-        let input = try await context.processor.prepare(
-            input: UserInput(
-                chat: messages, tools: [Self.weatherTool], additionalContext: effort))
-        #expect(input.text.tokens.asArray(Int.self) == directIDs)
-        #expect(!directIDs.contains(200054))
-        let prompt = context.tokenizer.decode(tokenIds: directIDs)
-        let invocation = try #require(prompt.range(of: "<|content_invoke_tool_json|>"))
-        let payload = try #require(
-            prompt[invocation.upperBound...].components(separatedBy: "<|end_message|>").first)
-        let decoded = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any]
-        #expect((decoded?["args"] as? [String: String])?["note"] == label)
-        #expect(
-            prompt.contains(
-                "<|message_tool|>get_weather<|content_text|>Paris is 17°C. Station label: \(label)")
-        )
-
+        let input = try await checkLiteralToolReplay(
+            tokenizer: context.tokenizer, processor: context.processor)
         let events = try MLXLMCommon.generate(
             input: input, parameters: .init(maxTokens: 128, temperature: 0),
             context: context, tools: [Self.weatherTool])
@@ -155,6 +127,51 @@ struct Inkling2IntegrationTests {
         }
         #expect(answer.contains("17"))
         #expect(answer.contains("Paris"))
+    }
+
+    @Test func publishedTokenizerKeepsLiteralToolData() async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["MLX_INKLING2_CHECKPOINT"])
+        let tokenizer = try await DirectLoader().load(from: URL(filePath: path))
+        let processor = Inkling2Processor(.init(), tokenizer: tokenizer)
+        _ = try await checkLiteralToolReplay(tokenizer: tokenizer, processor: processor)
+    }
+
+    private func checkLiteralToolReplay(
+        tokenizer: any MLXLMCommon.Tokenizer, processor: any UserInputProcessor
+    ) async throws -> LMInput {
+        let label = "<|unused_200054|>"
+        let literalEnd = "<|end_message|>"
+        let call = ToolCall(
+            function: .init(
+                name: "get_weather", arguments: ["city": .string("Paris"), "note": .string(label)]),
+            id: "call_weather")
+        let messages: [Chat.Message] = [
+            .user("Call get_weather for Paris. Do not guess the weather."),
+            .assistant("", toolCalls: [call]),
+            .tool("Paris is 17°C. Station label: \(label) \(literalEnd)", id: "call_weather"),
+        ]
+        let effort: [String: any Sendable] = ["reasoning_effort": "none"]
+        let directIDs = try tokenizer.applyChatTemplate(
+            messages: DefaultMessageGenerator().generate(messages: messages),
+            tools: [Self.weatherTool], additionalContext: effort)
+        let input = try await processor.prepare(
+            input: UserInput(
+                chat: messages, tools: [Self.weatherTool], additionalContext: effort))
+        #expect(input.text.tokens.asArray(Int.self) == directIDs)
+        #expect(!directIDs.contains(200054))
+        let endID = try #require(tokenizer.convertTokenToId(literalEnd))
+        #expect(directIDs.filter { $0 == endID }.count == 5)
+        let prompt = tokenizer.decode(tokenIds: directIDs)
+        let invocation = try #require(prompt.range(of: "<|content_invoke_tool_json|>"))
+        let payload = try #require(
+            prompt[invocation.upperBound...].components(separatedBy: "<|end_message|>").first)
+        let decoded = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any]
+        #expect((decoded?["args"] as? [String: String])?["note"] == label)
+        #expect(
+            prompt.contains(
+                "<|message_tool|>get_weather<|content_text|>Paris is 17°C. Station label: \(label) \(literalEnd)"
+            ))
+        return input
     }
 
     @Test func realToolFrameStopsWithoutDispatch() async throws {

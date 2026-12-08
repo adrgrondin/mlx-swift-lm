@@ -113,14 +113,13 @@ public enum VLMTypeRegistry {
         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
         "pixtral": create(PixtralConfiguration.self, PixtralVLM.init),
         "mistral3": create(Mistral3VLMConfiguration.self, Mistral3VLM.init),
-        "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "lfm3_vl": create(LFM3VLConfiguration.self, LFM3VL.init),
-        "inkling2_loop": { data in
-            try Inkling2(JSONDecoder().decode(Inkling2Configuration.self, from: data))
-        },
+        "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
+        "inkling2": create(Inkling2Configuration.self, Inkling2.init),
+        "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
     ])
 }
 
@@ -162,15 +161,15 @@ public enum VLMProcessorTypeRegistry {
             PixtralProcessorConfiguration.self, PixtralProcessor.init),
         "Mistral3Processor": create(
             Mistral3VLMProcessorConfiguration.self, Mistral3VLMProcessor.init),
+        "Lfm3VlProcessor": create(LFM3VLProcessorConfiguration.self, LFM3VLProcessor.init),
         "Lfm2VlProcessor": create(
             LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
-        "Lfm3VlProcessor": create(
-            LFM3VLProcessorConfiguration.self, LFM3VLProcessor.init),
-        "Inkling2Processor": create(Inkling2Configuration.self, Inkling2Processor.init),
         "Glm46VProcessor": create(
             GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
         "MuseGlimmerProcessor": create(
             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
+        "Inkling2Processor": create(
+            Inkling2ProcessorConfiguration.self, Inkling2Processor.init),
     ])
 }
 
@@ -524,7 +523,8 @@ public final class VLMModelFactory: GenericModelFactory {
             modelDirectory: modelDirectory, model: model,
             perLayerQuantization: baseConfig.perLayerQuantization,
             weightFileSelection: configuration.weightFileSelection,
-            excludedComponents: configuration.excludedComponents)
+            excludedComponents: configuration.excludedComponents,
+            embeddingStorage: configuration.embeddingStorage)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
@@ -569,7 +569,8 @@ public final class VLMModelFactory: GenericModelFactory {
             toolCallFormat: mutableConfiguration.toolCallFormat,
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig)
+            generationConfig: mutableConfiguration.generationConfig,
+            embeddingStorage: configuration.embeddingStorage)
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,
@@ -599,6 +600,12 @@ func resolveProcessorConfiguration(
         ?? configuration.processorType
     guard let processorType else {
         throw missingProcessorTypeError(filename: configuration.filename)
+    }
+    // LFM2-VL image settings can span both files.
+    if processorType == "Lfm2VlProcessor",
+        let data = try LFM2VLImageSettings.resolvedConfiguration(directory: modelDirectory)
+    {
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
     }
     return VLMProcessorConfiguration(data: configuration.data, processorType: processorType)
 }
@@ -687,5 +694,12 @@ private func readProcessorConfig(from url: URL) throws -> LoadedVLMProcessorConf
 public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
     public static func modelFactory() -> (any MLXLMCommon.ModelFactory)? {
         VLMModelFactory.shared
+    }
+
+    public static func drafters() -> [any MTPDrafterArchitecture.Type] {
+        [
+            Gemma4AssistantDraftModel.self, Inkling2DSparkDraftModel.self,
+            Qwen35VLMNextNDraftModel.self,
+        ]
     }
 }

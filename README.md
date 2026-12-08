@@ -30,6 +30,7 @@ Developers can use these examples in their own programs -- just import the swift
 - [MLXLLM](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxllm): Large language model example implementations
 - [MLXVLM](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxvlm): Vision language model example implementations
 - [MLXEmbedders](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxembedders): Popular encoders and embedding models example implementations
+- [MLXRerankers](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxrerankers): Score and sort documents by relevance to a query with local reranker models (BGE, Qwen3, Zerank-2, ContextualAI, Jina)
 - [MLXGuidedGeneration](Libraries/MLXGuidedGeneration/README.md): Grammar-constrained generation (JSON Schema or EBNF) for any MLX model.
 - [MLXFoundationModels](Libraries/MLXFoundationModels/README.md): Bridge MLX models into Apple's `FoundationModels.LanguageModel` for use with `LanguageModelSession`. (Requires the macOS/iOS/visionOS 27.0 SDK.)
 - [MLXScriptedLM](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxscriptedlm): Scripted tokenizers and language models -- good for tests or stubbing out behavior without weights
@@ -129,13 +130,10 @@ print(try await session.respond(to: "What is the capital of France?"))
 
 For vision, import `MLXVLM`, use `VLMModelFactory.shared` with
 `VLMRegistry.lfm3_vl_2b_4bit`, and pass images or videos to `ChatSession.respond`.
-Media prefill accepts one prompt at a time. Both models use upstream's LFM3 backbone,
-including its attention, RoPE, hybrid caches, and quantized vocabulary projection.
-Both wrappers share the language head. Text retains upstream token prefill; vision uses
-chunked embedding prefill. Padding-aware convolution state and reasoning-history
-formatting are preserved; there is no separate vision-language decoder.
-The shared `LFM3LanguageModel` retains the public `LanguageModel` API, including
-checkpoint loading and text preparation.
+LFM3-VL accepts one unpadded prompt at a time. Both models use upstream's LFM3
+backbone, including its attention, RoPE, and hybrid caches. The vision encoder
+and projector load on the first image or video turn. Text uses token prefill;
+vision uses chunked embedding prefill.
 
 Thinking is enabled by the checkpoint template by default. Set
 `additionalContext: ["enable_thinking": false]` on the session to disable it;
@@ -151,13 +149,8 @@ vision-token cap. Pass `processing: .init()` to avoid `ChatSession`'s default
 for your memory budget. Video uses a clip-wide pixel budget; its default sampling
 is 2 fps, at least 4 and at most 768 frames, limited by the source frame count.
 An explicit `processing.video` frame count or FPS replaces the default request,
-subject to the model's frame limit. Odd sampled counts are preserved and the last
-frame is repeated only when forming temporal patches.
-
-Video assets are sampled by source-frame index rather than duration endpoints.
-Decoded `VideoFrame` inputs must have finite, increasing timestamps; these are
-preserved in prompts and their average spacing determines the sampling FPS.
-Asset prompts use frame-index/FPS timestamps, following the released processor.
+subject to the model's frame limit. The processor repeats the last frame as
+needed to form a complete temporal patch.
 The official VL quantization uses 4-bit language projections, an 8-bit tied
 embedding, and BF16 vision/projector weights; it is not an all-4-bit model.
 Long context and high-resolution media require additional activation and cache
@@ -323,6 +316,39 @@ if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
 Here, we combine `MLXFoundationModels` with [`MLXGuidedGeneration`](Libraries/MLXGuidedGeneration/README.md) by requesting a `@Generable` type: the response is grammar-constrained to that type's schema. `MLXGuidedGeneration` is a standalone primitive that constrains any MLX model's output to a schema.
 
 Other capabilities include `.vision`, `.toolCalling`, and `.reasoning`. See [Libraries/MLXFoundationModels](Libraries/MLXFoundationModels/README.md) for the full capability set, custom weights and loaders, and more information about using MLXFoundationModels.
+
+## Reranking
+
+`MLXRerankers` loads local reranker models through one API. `RerankerModelFactory` reads the checkpoint configuration and picks the matching implementation, so BGE v2, Qwen3, Zerank-2, ContextualAI, and Jina v3/v3.5 rerankers share the same calling code. Add the `MLXRerankers` product to your target:
+
+```swift
+import HuggingFace
+import MLXHuggingFace
+import MLXLMCommon
+import MLXRerankers
+import Tokenizers
+
+let reranker = try await RerankerModelFactory.shared.loadContainer(
+    from: #hubDownloader(),
+    using: #huggingFaceTokenizerLoader(),
+    id: "Qwen/Qwen3-Reranker-0.6B"
+)
+
+let candidates = [
+    "Swift tasks run inside a hierarchy that propagates cancellation.",
+    "The Golden Gate Bridge opened in 1937.",
+]
+let response = try await reranker.rerank(
+    query: "How does Swift structured concurrency work?",
+    documents: candidates,
+    topK: 1
+)
+for result in response.results {
+    print(result.score, candidates[result.index])
+}
+```
+
+Scores are model-specific, so do not reuse thresholds across models. See the [MLXRerankers documentation](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxrerankers) for custom checkpoints, document identifiers, and execution limits.
 
 ## Contributing
 

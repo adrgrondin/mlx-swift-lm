@@ -82,7 +82,11 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
             //
             { (huggingFaceTokenizer: Tokenizers.Tokenizer) -> MLXLMCommon.Tokenizer in
                 struct TokenizerBridge: MLXLMCommon.Tokenizer {
-                    let upstream: any Tokenizers.Tokenizer
+                    private let upstream: any Tokenizers.Tokenizer
+
+                    init(_ upstream: any Tokenizers.Tokenizer) {
+                        self.upstream = upstream
+                    }
 
                     func encode(text: String, addSpecialTokens: Bool) -> [Int] {
                         upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
@@ -125,7 +129,7 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
                     }
                 }
 
-                return TokenizerBridge(upstream: huggingFaceTokenizer)
+                return TokenizerBridge(huggingFaceTokenizer)
             }(\(argument))
             """
     }

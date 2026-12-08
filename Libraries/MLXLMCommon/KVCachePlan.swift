@@ -217,9 +217,9 @@ package final class KVCacheStorage {
     /// Open a staged round over these entries, or `nil` when one of them cannot take part.
     ///
     /// Every leaf is classified before anything is constructed, so a refusal leaves the entries
-    /// exactly as they were and the caller can fall back to unstaged decoding. Nested
-    /// ``CacheList`` topologies are refused too: they expand to more leaves than array slots, and
-    /// the caches handed back have to line up with the live array positionally.
+    /// exactly as they were and the caller can fall back to unstaged decoding. A ``CacheList``
+    /// takes part through its children, presented as one list in its slot; a list nested in a
+    /// list is refused.
     ///
     /// - Parameter maximumPositions: the widest write the round will make. Append-only leaves are
     ///   admitted only if they can still be rewound after absorbing it.
@@ -235,10 +235,9 @@ package final class KVCacheStorage {
                 strategies.append(AppendOnlyRoundStrategy(slot: slot, live: entry))
                 continue
             }
-            guard !(entry is CacheList),
+            guard
                 let strategy = KVCacheRoundStrategyFactory.make(
-                    for: KVCacheLeaf(path: [slot], cache: entry), slot: slot,
-                    maximumPositions: maximumPositions)
+                    for: entry, slot: slot, maximumPositions: maximumPositions)
             else { return nil }
             strategies.append(strategy)
         }
@@ -370,6 +369,7 @@ package final class KVCacheStorage {
                 switch leaf.recovery {
                 case .trim: []
                 case .copy(let copy): copy.innerState()
+                case .deferredCopy(let checkpoint): checkpoint.copy?.innerState() ?? []
                 case .varianceNormalized(let checkpoint): checkpoint.innerState()
                 }
             }
@@ -381,32 +381,50 @@ package final class KVCacheStorage {
         }
 
         fileprivate enum Recovery {
-            case trim
+            /// Trim the leaf back to the positions it held, so writes past the timeline go too.
+            case trim(offset: Int)
             case copy(KVCache)
+            case deferredCopy(RotatingKVCache.DeferredCheckpointCopy)
             case varianceNormalized(VarianceNormalizedKVCache.Checkpoint)
 
-            func canRestore(_ leaf: KVCacheLeaf, trimming count: Int) -> Bool {
+            func canRestore(_ leaf: KVCacheLeaf) -> Bool {
                 switch self {
-                case .trim:
-                    return leaf.checkpointStrategy == .trim && leaf.cache.maxTrimCount >= count
+                case .trim(let offset):
+                    return leaf.checkpointStrategy == .trim
+                        && Self.canTrim(leaf.cache, back: offset)
                 case .copy(let copy):
                     return type(of: leaf.cache) == type(of: copy)
                         && leaf.cache.maxSize == copy.maxSize
+                case .deferredCopy(let checkpoint):
+                    if let copy = checkpoint.copy {
+                        return Recovery.copy(copy).canRestore(leaf)
+                    }
+                    return leaf.cache is RotatingKVCache
+                        && Self.canTrim(leaf.cache, back: checkpoint.offset)
                 case .varianceNormalized(let checkpoint):
                     return (leaf.cache as? VarianceNormalizedKVCache)
                         .map { $0.canRestore(checkpoint) } ?? false
                 }
             }
 
-            func restore(_ cache: KVCache, trimming count: Int) -> KVCache {
+            /// Whether `cache` can trim back to `offset`, including positions past the timeline.
+            static func canTrim(_ cache: KVCache, back offset: Int) -> Bool {
+                cache.offset >= offset && cache.maxTrimCount >= cache.offset - offset
+            }
+
+            func restore(_ cache: KVCache) -> KVCache {
                 switch self {
-                case .trim:
+                case .trim(let offset):
+                    let count = cache.offset - offset
                     if count > 0 {
                         precondition(cache.trim(count) == count, "a checked prefix trim failed")
                     }
                     return cache
                 case .copy(let copy):
                     return copy.copy()
+                case .deferredCopy(let checkpoint):
+                    return checkpoint.copy?.copy()
+                        ?? Recovery.trim(offset: checkpoint.offset).restore(cache)
                 case .varianceNormalized(let checkpoint):
                     let cache = cache as! VarianceNormalizedKVCache
                     cache.restore(checkpoint)
@@ -424,6 +442,13 @@ package final class KVCacheStorage {
             && (plan.requiresRealizedCheckpoint || strategies.contains { $0 != .trim })
     }
 
+    /// Whether ``checkpoint()`` would copy a leaf's state now, rather than record where to
+    /// trim it back to.
+    package var checkpointCopiesState: Bool {
+        KVCacheTree.leaves(in: cache, includingAuxiliary: true)
+            .contains { $0.checkpointStrategy == .copy }
+    }
+
     /// Copies only bounded state, including within composite caches. Unknown leaves refuse.
     package func checkpoint() -> Checkpoint? {
         precondition(!roundIsOpen, "cannot checkpoint while a staged round is open")
@@ -432,7 +457,9 @@ package final class KVCacheStorage {
         let saved = leaves.map { leaf -> Checkpoint.Leaf in
             let recovery: Checkpoint.Recovery
             switch leaf.checkpointStrategy {
-            case .trim: recovery = .trim
+            case .trim: recovery = .trim(offset: leaf.cache.offset)
+            case .deferredCopy:
+                recovery = .deferredCopy((leaf.cache as! RotatingKVCache).deferCheckpointCopy())
             case .copy:
                 recovery = .copy(
                     (leaf.cache as? RotatingKVCache)?.copyForCheckpoint()
@@ -458,9 +485,8 @@ package final class KVCacheStorage {
         else { return false }
         let leaves = KVCacheTree.leaves(in: cache, includingAuxiliary: true)
         guard leaves.map(\.path) == checkpoint.leaves.map(\.path) else { return false }
-        let count = processedTokenCount - checkpoint.processedTokenCount
         return zip(leaves, checkpoint.leaves).allSatisfy { leaf, saved in
-            saved.recovery.canRestore(leaf, trimming: count)
+            saved.recovery.canRestore(leaf)
         }
     }
 
@@ -468,12 +494,11 @@ package final class KVCacheStorage {
     @discardableResult
     package func restore(_ checkpoint: Checkpoint) -> Bool {
         guard canRestore(checkpoint) else { return false }
-        let count = processedTokenCount - checkpoint.processedTokenCount
         var restored = cache
         var index = 0
         KVCacheTree.rewrite(&restored, includingAuxiliary: true) { leaf in
             defer { index += 1 }
-            return checkpoint.leaves[index].recovery.restore(leaf.cache, trimming: count)
+            return checkpoint.leaves[index].recovery.restore(leaf.cache)
         }
         cache = restored
         processedTokenCount = checkpoint.processedTokenCount
@@ -488,6 +513,29 @@ package final class KVCacheStorage {
     package func emittedLength(forLeaf index: Int) -> Int {
         guard cache.indices.contains(index) else { return processedTokenCount }
         return Swift.min(processedTokenCount, cache[index].maxSize ?? .max)
+    }
+
+    /// Rebinds deferred checkpoints to an independent copy of this storage.
+    package func copyCheckpoint(_ checkpoint: Checkpoint, to destination: KVCacheStorage)
+        -> Checkpoint
+    {
+        let sourceLeaves = Dictionary(
+            uniqueKeysWithValues:
+                KVCacheTree.leaves(in: cache, includingAuxiliary: true).map { ($0.path, $0.cache) })
+        let destinationLeaves = Dictionary(
+            uniqueKeysWithValues:
+                KVCacheTree.leaves(in: destination.cache, includingAuxiliary: true)
+                .map { ($0.path, $0.cache) })
+        let leaves = checkpoint.leaves.map { saved in
+            guard case .deferredCopy(let deferred) = saved.recovery else { return saved }
+            let source = sourceLeaves[saved.path] as? RotatingKVCache
+            let target = destinationLeaves[saved.path] as? RotatingKVCache
+            let copy = RotatingKVCache.copyCheckpoint(deferred, from: source, to: target)
+            return Checkpoint.Leaf(path: saved.path, recovery: .deferredCopy(copy))
+        }
+        return Checkpoint(
+            processedTokenCount: checkpoint.processedTokenCount, plan: checkpoint.plan,
+            leaves: leaves)
     }
 
     /// Create an independent snapshot while preserving plan and progress.

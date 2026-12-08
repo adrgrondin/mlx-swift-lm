@@ -188,7 +188,9 @@ extension ModelLoadingSuite.MultiTurnToolCallingTests {
         let request = makeExecutorRequest(
             transcript: try continuationTranscript(),
             enabledTools: [flashlightTool()],
-            generationOptions: GenerationOptions(maximumResponseTokens: 128),
+            generationOptions: GenerationOptions(
+                samplingMode: reproducibleSampling(thinking: reasoningLevel != nil),
+                maximumResponseTokens: 128),
             contextOptions: ContextOptions(reasoningLevel: reasoningLevel))
 
         let stream = try await executeResponse(executor, request: request, model: model)
@@ -227,6 +229,7 @@ extension ModelLoadingSuite.MultiTurnToolCallingTests {
             transcript: try continuationTranscript(),
             enabledTools: [flashlightTool()],
             generationOptions: GenerationOptions(
+                samplingMode: reproducibleSampling(thinking: reasoningLevel != nil),
                 maximumResponseTokens: 128,
                 toolCallingMode: .required),
             contextOptions: ContextOptions(reasoningLevel: reasoningLevel))

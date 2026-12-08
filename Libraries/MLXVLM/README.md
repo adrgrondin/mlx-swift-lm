@@ -86,67 +86,60 @@ Currently supported model types are:
 - muse_glimmer
 - lfm3_vl ([image/video processing and usage](../../README.md#liquidai-lfm3))
 - diffusion_gemma
-- inkling2_loop
+- inkling2, inkling2_loop
 
-## Inkling 2 Mini
+## Inkling 2
 
-Load [Inkling-2-Mini-4bit](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit)
-with `VLMModelFactory.shared` and `VLMRegistry.inkling2Mini4Bit`. It accepts text
-and one or more still images in a single prompt. The image processor reads its
-settings from `config.json`. Prompts without tool history or declarations use the
-checkpoint's `chat_template.jinja`. The experts retain the checkpoint's NVFP4 and MXFP8
-weights, including per-expert scales for NVFP4. `ChatSession.streamDetails`
-reports reasoning separately from the answer and omits the wire markers. You can
-set `reasoning_effort` in `ChatSession`'s `additionalContext`. Tool prompts work
-with both `#huggingFaceTokenizerLoader()` and `#adaptHuggingFaceTokenizer`.
-`ChatSession` can dispatch validated calls and replay tool results without treating
-literal token spellings in them as model controls. A configured stop string in a
-tool frame stops generation before that frame can be dispatched.
+Inkling 2 Mini (`inkling2_loop`) runs its middle 12 layers three times per token, and
+Inkling 2 Small (`inkling2`) runs each layer once. Both load through `VLMModelFactory`,
+from mlx-lm conversions or from Thinking Machines' own repositories, such as
+`thinkingmachines/Inkling-2-Mini`, whose experts stay in NVFP4 and MXFP8.
+The vision tower loads on the first image, so text-only use does not pay for it.
 
-The processor caps each image at 4,096 image tokens by default. Override that cap
-with `UserInput.Processing.maxPixels`; the limit includes padding to the 40×40
-merge grid. Images already within the budget are not resized by the cap.
+The chat template sets the thinking effort, 0.9 by default. Pass another one in
+`additionalContext`, for example `["reasoning_effort": "low"]`: a name (`none`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or a number from 0 to 0.99.
+Thinking, answers and tool calls stream as reasoning, text and `ToolCall` events
+through the `.inkling` tool-call format. A thinking budget closes the thinking frame
+with `<|end_message|>`, and the model answers in its next frame.
 
-Inkling supports bounded KV caches with a retained prefix. Affine KV-cache
-quantization compresses eligible full-attention layers; decode materializes their
-keys and values because Inkling's per-query attention sinks need dense attention.
-During inference, cached short GPU steps fuse static BF16 convolution and its
-cache update. For compatible BF16 heads, a second Metal kernel clips query, key,
-and relative heads and normalizes values in one pass. Training, longer chunks,
-and CPU execution use reference operations. Dynamic convolution is unchanged.
+Thinking Machines ship a DSpark draft in `mtp.safetensors`. With that file beside the
+weights, load the drafter from the model's directory with
+`MTPDrafterModelFactory.visionLanguage`. It drafts up to 7 tokens
+per round, greedy or sampled. Every verify pass reads the experts of all its tokens, so
+measure on your machine: on an M6 Mac mini, 4-bit Mini decodes about 40 tokens per second
+without the draft and 35 with 2 drafts per round (`blockSize: 3`). The draft is faster only
+on repetitive text, such as counting.
 
-To run the checkpoint decode benchmark, set `MLX_INKLING2_CHECKPOINT` to the
-local model directory and `MLX_INKLING2_BENCHMARK=1` in the integration test
-environment. Run `Inkling2IntegrationTests/benchmarkPublishedCheckpointDecode()`
-in Release with `ENABLE_TESTABILITY=YES`.
+Images keep their native resolution, padded to 40-pixel blocks, and each block is
+one image token. Set `UserInput.Processing.maxPixels` to bound the image tokens.
+If you construct `LMInput` directly, supply a nonempty prompt. Images need a
+nonempty patch grid, and image placeholders must have matching image data.
 
-This port targets the published MLX conversion. Raw training checkpoints, video,
-audio, and DSpark are not supported. Prefill uses the reference relative-attention
-math rather than the upstream fused kernel, so long prompts can be slower and
-use more memory.
-
-## DiffusionGemma
-
-DiffusionGemma loads through `VLMModelFactory` and supports text, images, video
-frames, and Gemma 4 tool-call parsing. `ChatSession` and the `generate` APIs select
-block diffusion automatically. Audio and speculative decoding are unsupported.
-
-Set `GenerateParameters.diffusion` to control denoiser temperature, canvas size,
-and the entropy-bound or confidence-threshold sampler. `maxTokens` limits emitted
-tokens; `seed` also controls canvas initialization. Autoregressive sampling and
-penalty settings do not affect diffusion. A custom logit processor applies to
-every canvas position at each denoising step, as in Transformers. Its history
-holds the prompt and the emitted tokens, never provisional canvas tokens. A
-processor that steers one token at a time, such as a thinking budget, conforms
-to `SequentialLogitProcessor` and is skipped with a warning. Generation
-component validators still run before prefill.
-
-Checkpoint preparation maps text and vision tensors together with their file
-metadata and per-layer quantization settings. Conflicting aliases fail loading,
-and unknown tensors remain visible to strict parameter validation. Untied output
-projections require their own checkpoint weights.
+KV caches can be full precision or affine quantized (`kvBits`); TurboQuant and the
+variance-normalized caches are not supported. Rebuild any saved prompt cache that
+uses either unsupported strategy before resuming generation. Rotating capacity can
+retain a tail, but not a pinned prefix.
 
 See [llm-tool](../../Tools/llm-tool)
+
+# LFM2-VL
+
+`LFM2VLProcessor` prepares images as transformers' `Lfm2VlProcessor` does; its documentation
+describes the resize, decoding and errors. Callers who used it before will also notice:
+
+- The processor settings are read as mlx-vlm reads them: `processor_config.json` overrides
+  `preprocessor_config.json`, and a missing `resample` is bicubic. The files' tiling settings
+  (`do_image_splitting`, `min_tiles`, `max_tiles`, `use_thumbnail`) are ignored, as mlx-vlm
+  ignores them, so tiling stays on although LiquidAI's MLX repos turn it off. A value of the
+  wrong type keeps its default. A `resample` other than 2 (bilinear) or 3 (bicubic) fails the
+  load.
+- Extra `<image>` in system, assistant and tool messages and in tool specs are read as text,
+  so a reply that contains `<image>` does not break the next turns. transformers raises on
+  those.
+- A prompt can hold several images of different sizes.
+- A `resize` of 0 × 0, an `image_mean` or `image_std` that is not 1 or 3 values long, and a
+  tokenizer without the image tokens throw `VLMError`.
 
 # Adding a Model
 
@@ -548,3 +541,12 @@ configuration by id:
 # Using a Model
 
 See [MLXLMCommon/README.md](../MLXLMCommon/README.md#using-a-model).
+
+## LFM3-VL component loading
+
+LFM3-VL loads its vision encoder and projector on first image or video use.
+Set `ModelConfiguration.excludedComponents = [.vision]` for text-only use.
+An image or video request then throws `OnDemandComponentError.unavailable(.vision)`.
+Use `componentLoading: .immediate` to load vision together with the language model,
+including when converting a checkpoint. The model memory report includes the
+vision component after it loads.

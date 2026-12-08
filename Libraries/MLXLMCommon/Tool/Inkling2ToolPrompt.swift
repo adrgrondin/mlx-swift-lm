@@ -9,7 +9,9 @@ public enum _Inkling2ToolPrompt {
         init(_ message: String) { errorDescription = message }
     }
 
-    private typealias Frame = Inkling2ToolCallParser
+    private static let model = "<|message_model|>"
+    private static let invocation = "<|content_invoke_tool_json|>"
+    private static let end = "<|end_message|>"
     private static let image = "<|unused_200054|>"
     private static let endSampling = "<|content_model_end_sampling|>"
 
@@ -25,7 +27,7 @@ public enum _Inkling2ToolPrompt {
                         || ($0["tool_calls"] as? [Message])?.isEmpty == false
                 }), tokenizer.eosToken == endSampling,
             tokenizer.singleTokenID(for: image) == 200054,
-            tokenizer.singleTokenID(for: Frame.invocation) != nil
+            tokenizer.singleTokenID(for: invocation) != nil
         else { return nil }
 
         var prompt = Prompt(tokenizer: tokenizer)
@@ -40,7 +42,7 @@ public enum _Inkling2ToolPrompt {
                 ]
             }
             prompt.wire(
-                "<|message_system|>tool_declare<|content_xml|>\(try json(specs))\(Frame.end)")
+                "<|message_system|>tool_declare<|content_xml|>\(try json(specs))\(end)")
         }
         let effort = try effortBlock(additionalContext?["reasoning_effort"])
         var needsEffort = true
@@ -61,7 +63,7 @@ public enum _Inkling2ToolPrompt {
             switch role {
             case "system": header = "<|message_system|>"
             case "user": header = "<|message_user|>"
-            case "assistant": header = Frame.header
+            case "assistant": header = model
             case "tool": header = "<|message_tool|>"
             default: throw PromptError("Unknown Inkling 2 message role: \(role)")
             }
@@ -102,7 +104,7 @@ public enum _Inkling2ToolPrompt {
                             throw PromptError(
                                 "Inkling 2 accepts images only in user and tool messages")
                         }
-                        prompt.wire(prefix + "<|content_image|>" + image + Frame.end)
+                        prompt.wire(prefix + "<|content_image|>" + image + end)
                     default:
                         throw PromptError("Unsupported content part in Inkling 2 \(role) message")
                     }
@@ -120,7 +122,7 @@ public enum _Inkling2ToolPrompt {
                 }
                 let payload = try
                     "{\"name\":\(json(functionName)),\"args\":\(json(args as? Message ?? [:]))}"
-                prompt.wire(header + functionName + Frame.invocation + payload + Frame.end)
+                prompt.wire(header + functionName + Self.invocation + payload + end)
             }
             if role == "assistant" { prompt.wire(endSampling) }
         }
@@ -163,7 +165,7 @@ public enum _Inkling2ToolPrompt {
             throw PromptError("Inkling 2 reasoning effort must be in [0, 0.99]")
         }
         return
-            "<|message_system|><|content_text|>Thinking effort level: \(level == 0 ? "0" : String(level))\(Frame.end)"
+            "<|message_system|><|content_text|>Thinking effort level: \(level == 0 ? "0" : String(level))\(end)"
     }
 
     private struct Prompt {
@@ -185,7 +187,7 @@ public enum _Inkling2ToolPrompt {
                 flush()
                 wire("|" + part)
             }
-            wire(Frame.end)
+            wire(end)
         }
 
         mutating func flush() {

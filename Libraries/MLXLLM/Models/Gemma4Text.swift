@@ -1645,9 +1645,16 @@ private class Gemma4TextExperts: Module {
 
 // MARK: - Public Model
 
-public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
+public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
+    public var inputOnlyEmbeddings: [Embedding] {
+        [model.embedTokensPerLayer].compactMap { $0 } + (lmHead == nil ? [] : [model.embedTokens])
+    }
+
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     /// Set to `false` to force the eager (non-compiled) decoder path for A/B
     /// testing. Defaults to `true` (native compiled path enabled).
@@ -1789,7 +1796,7 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: config.slidingWindow,
-                usesSlidingWindow: config.layerTypes[i] != "full_attention")
+                usesSlidingWindow: config.layerTypes[i] != "full_attention", start: .deferred)
         }
     }
 }

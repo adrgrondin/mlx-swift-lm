@@ -9,13 +9,14 @@
 // gate per attention head, partial RoPE on full-attention layers, and an
 // optional RMSNorm on each block output ("sandwich norm").
 //
-// The text and vision-language models share this configuration and backbone.
+// The configuration and backbone live here so that MLXLLM's `LFM3Model` and a future
+// MLXVLM wrapper share one implementation.
 
 import Foundation
 import MLX
 import MLXNN
 
-public struct LFM3Configuration: Codable, Sendable, ModelConfigurationValidating {
+public struct LFM3Configuration: Codable, Sendable {
     public enum LayerType: String, Codable, Sendable {
         case conv
         case fullAttention = "full_attention"
@@ -26,17 +27,20 @@ public struct LFM3Configuration: Codable, Sendable, ModelConfigurationValidating
         package let ropeType: String
         package let ropeTheta: Float
         package let partialRotaryFactor: Float
+        package let factor: Float
 
         enum CodingKeys: String, CodingKey {
             case ropeType = "rope_type"
             case ropeTheta = "rope_theta"
             case partialRotaryFactor = "partial_rotary_factor"
+            case factor
         }
 
         init(ropeTheta: Float, partialRotaryFactor: Float = 1.0) {
             self.ropeType = "default"
             self.ropeTheta = ropeTheta
             self.partialRotaryFactor = partialRotaryFactor
+            self.factor = 1.0
         }
 
         package init(from decoder: Decoder) throws {
@@ -46,6 +50,10 @@ public struct LFM3Configuration: Codable, Sendable, ModelConfigurationValidating
             self.ropeTheta = try container.decode(Float.self, forKey: .ropeTheta)
             self.partialRotaryFactor =
                 try container.decodeIfPresent(Float.self, forKey: .partialRotaryFactor) ?? 1.0
+            // Neither the reference nor transformers reads factor for "default".
+            self.factor =
+                ropeType == "proportional"
+                ? try container.decodeIfPresent(Float.self, forKey: .factor) ?? 1.0 : 1.0
         }
     }
 
@@ -185,41 +193,21 @@ public struct LFM3Configuration: Codable, Sendable, ModelConfigurationValidating
                     forKey: .ropeParameters, in: container,
                     debugDescription: "rope_parameters has no entry for \(layerType.rawValue)")
             }
-            // Scaled RoPE types are not ported; running them as default would be wrong.
-            guard rope.ropeType == "default" else {
+            // Other RoPE types are not ported; running them as default would be wrong.
+            guard rope.ropeType == "default" || rope.ropeType == "proportional" else {
                 throw DecodingError.dataCorruptedError(
                     forKey: .ropeParameters, in: container,
                     debugDescription: "Unsupported LFM3 rope_type '\(rope.ropeType)'")
             }
             guard rope.ropeTheta.isFinite, rope.ropeTheta > 0,
-                rope.partialRotaryFactor.isFinite, (0 ... 1).contains(rope.partialRotaryFactor)
+                rope.partialRotaryFactor.isFinite, (0 ... 1).contains(rope.partialRotaryFactor),
+                rope.factor.isFinite, rope.factor > 0
             else {
                 throw DecodingError.dataCorruptedError(
                     forKey: .ropeParameters, in: container,
                     debugDescription:
-                        "LFM3 requires finite positive rope_theta and partial_rotary_factor in [0, 1]"
+                        "LFM3 requires finite positive rope_theta and factor, and partial_rotary_factor in [0, 1]"
                 )
-            }
-        }
-    }
-
-    public func validateModelConfiguration() throws {
-        guard hiddenSize > 0, intermediateSize > 0, vocabularySize > 0,
-            hiddenLayers > 0, layerTypes.count == hiddenLayers,
-            attentionHeads > 0, kvHeads > 0, attentionHeads % kvHeads == 0,
-            headDim > 0, headDim % 2 == 0, convLCache > 0, slidingWindow > 0,
-            normEps.isFinite, normEps > 0,
-            maxPositionEmbeddings.map({ $0 > 0 }) ?? true
-        else {
-            throw ModelFactoryError.invalidConfiguration("Invalid LFM3 dimensions, cache, or norm")
-        }
-        for type in Set(layerTypes) where type != .conv {
-            guard let rope = ropeParameters[type.rawValue], rope.ropeType == "default",
-                rope.ropeTheta.isFinite, rope.ropeTheta > 0,
-                rope.partialRotaryFactor.isFinite, (0 ... 1).contains(rope.partialRotaryFactor)
-            else {
-                throw ModelFactoryError.invalidConfiguration(
-                    "Invalid LFM3 RoPE for \(type.rawValue)")
             }
         }
     }
@@ -262,12 +250,14 @@ class LFM3Attention: Module {
         // full-head frequencies, which is what ProportionalRoPE does. RoPE(dimensions:)
         // would rotate a contiguous prefix with different frequencies instead.
         let rope = args.ropeParameters[layerType.rawValue]!
-        if rope.partialRotaryFactor < 1 {
+        // As in the reference, "default" + partial rotates like transformers' "proportional".
+        if rope.ropeType == "proportional" || rope.partialRotaryFactor < 1 {
             self.rope = initializeRope(
                 dims: headDim, base: rope.ropeTheta, traditional: false,
                 scalingConfig: [
                     "type": .string("proportional"),
                     "partial_rotary_factor": .float(rope.partialRotaryFactor),
+                    "factor": .float(rope.factor),
                 ],
                 maxPositionEmbeddings: nil)
         } else {
@@ -328,12 +318,12 @@ class LFM3ShortConv: Module {
     }
 
     func callAsFunction(_ x: MLXArray, cache: MambaCache?) -> MLXArray {
-        let mask = cache?.makeMask(N: x.dim(1))?.expandedDimensions(axis: -1)
-        let input = mask.map { MLX.where($0, x, zeros(like: x)) } ?? x
-        let BCx = inProj(input).split(parts: 3, axis: -1)
+        let BCx = inProj(x).split(parts: 3, axis: -1)
         let (B, C) = (BCx[0], BCx[1])
         var Bx = B * BCx[2]
-        if let mask { Bx = MLX.where(mask, Bx, zeros(like: Bx)) }
+        if let mask = cache?.makeMask(N: x.dim(1)) {
+            Bx = which(mask[.ellipsis, .newAxis], Bx, 0)
+        }
 
         // The cache holds the last `lCache - 1` inputs, so the conv needs no padding.
         let state =
@@ -341,10 +331,10 @@ class LFM3ShortConv: Module {
         Bx = concatenated([state, Bx], axis: -2)
         if let cache {
             if let lengths = cache.currentLengths {
-                let ends = clip(lengths, min: 0, max: x.dim(1)).asType(.int32)
-                let indices = (ends[0..., .newAxis] + MLXArray(0 ..< (lCache - 1)))[
-                    0..., 0..., .newAxis]
-                cache[0] = contiguous(takeAlong(Bx, indices, axis: 1))
+                let ends = clip(lengths, min: 0, max: x.dim(1))
+                let positions = (ends[0..., .newAxis] + MLXArray(0 ..< lCache - 1))[
+                    .ellipsis, .newAxis]
+                cache[0] = contiguous(takeAlong(Bx, positions, axis: 1))
             } else {
                 cache[0] = contiguous(Bx[0..., (Bx.dim(1) - (lCache - 1))..., 0...])
             }
@@ -355,18 +345,18 @@ class LFM3ShortConv: Module {
     }
 }
 
-package class LFM3MLP: Module, UnaryLayer {
+class LFM3MLP: Module, UnaryLayer {
     @ModuleInfo(key: "w1") var w1: Linear
     @ModuleInfo(key: "w2") var w2: Linear
     @ModuleInfo(key: "w3") var w3: Linear
 
-    package init(dim: Int, hiddenDim: Int) {
+    init(dim: Int, hiddenDim: Int) {
         _w1.wrappedValue = Linear(dim, hiddenDim, bias: false)
         _w2.wrappedValue = Linear(hiddenDim, dim, bias: false)
         _w3.wrappedValue = Linear(dim, hiddenDim, bias: false)
     }
 
-    package func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
         w2(silu(w1(x)) * w3(x))
     }
 }
@@ -539,8 +529,37 @@ public class LFM3ModelInner: Module {
                 try makeHybridAttentionKVCache(
                     parameters: parameters,
                     slidingWindow: args.slidingWindow,
-                    usesSlidingWindow: layerType == .slidingAttention)
+                    usesSlidingWindow: layerType == .slidingAttention, start: .deferred)
             }
         }
+    }
+}
+
+extension LFM3ModelInner {
+    package static func validate(tokenizer: any Tokenizer) throws {
+        guard tokenizer.convertTokenToId("<|startoftext|>") == 124894,
+            tokenizer.convertTokenToId(".reduce") == 96744
+        else { return }
+        // Probe vocabulary entries affected by ignore_merges and code-point splitting.
+        for (text, pieces) in [
+            (".reduce", [".reduce"]), ("line.\r\nThis", ["line", ".čĊ", "This"]),
+        ] {
+            let expected = pieces.compactMap { tokenizer.convertTokenToId($0) }
+            guard expected.count == pieces.count,
+                !expected.contains(where: { $0 == tokenizer.unknownTokenId })
+            else { continue }
+            guard tokenizer.encode(text: text, addSpecialTokens: false) == expected else {
+                throw LFM3TokenizerError.incompatible
+            }
+        }
+    }
+}
+
+private enum LFM3TokenizerError: LocalizedError {
+    case incompatible
+
+    var errorDescription: String? {
+        "LFM3 requires a tokenizer that honors BPE ignore_merges and splits regexes by code point. "
+            + "Use a tokenizer containing swift-transformers fixes #397 and #398, or a compatible TokenizerLoader."
     }
 }

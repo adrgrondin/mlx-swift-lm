@@ -19,7 +19,9 @@ do development _in_ mlx-swift-lm.
 Checkpoint namespaces can differ from runtime module paths. Implement
 ``BaseLanguageModel/prepareCheckpoint(_:)`` with ``CheckpointNameMapping`` for
 renames and exclusions, or ``CheckpointComponent`` to select a component from a
-larger checkpoint. These operations preserve source metadata and per-layer
+larger checkpoint. A Python `sanitize` that renames with a table of `re.sub`
+calls ports row by row to `.replaceMatches(pattern, with: template)` rules.
+These operations preserve source metadata and per-layer
 precision. Keep architecture-specific numeric conversions in the model's hook.
 See <doc:model-compatibility> for the loading contract and validation rules.
 
@@ -315,7 +317,7 @@ public init(dimensions: Int, eps: Float = 1e-5) {
 }
 ```
 
-Note that the weight is given an initial value and shape based on the parameters to the initializer. In typical inference use, these values will be replaced when the weights are loaded (``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:)-fqoy``).
+Note that the weight is given an initial value and shape based on the parameters to the initializer. In typical inference use, these values will be replaced when the weights are loaded (``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:embeddingStorage:)-7iyka``).
 
 * Note: If the property names in Python don't make good Swift names, you can use the `@ParameterInfo` property wrapper to specify the key: `@ParameterInfo(key: "some_weight") var weight: MLXArray`
 
@@ -581,6 +583,7 @@ private class GemmaModelInner: Module {
 public class GemmaModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     let modelType: String
     private let model: GemmaModelInner

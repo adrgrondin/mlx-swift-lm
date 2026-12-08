@@ -55,7 +55,7 @@ struct LFM3IntegrationTests {
         let frames = (0 ..< 120).map { index in
             VideoFrame(
                 image: .ciImage(index < 60 ? red : blue),
-                timeStamp: CMTime(value: Int64(index), timescale: 30))
+                timeStamp: CMTime(value: 300 + Int64(index), timescale: 30))
         }
         let videoSession = ChatSession(
             container, generateParameters: .init(maxTokens: 128, temperature: 0),

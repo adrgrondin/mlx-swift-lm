@@ -87,8 +87,7 @@ class LlamaMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let activation = silu(gate(x))
-        return down(activation * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -150,10 +149,14 @@ public class LlamaModelInner: Module {
 }
 
 /// Model for Llama and Mistral model types.
-public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider {
+public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart {
+        .compressed(headDim: configuration.resolvedHeadDimensions)
+    }
 
     public let model: LlamaModelInner
 

@@ -29,6 +29,11 @@ let weightBytes = memory.total
 component loads on first use. The KV cache is not included; read
 ``KVCacheStatus/memoryBytes`` for it.
 
+``ModelMemory/backed`` is the part of the model held in file-backed embedding tables. The
+system reads those pages on use and can reclaim them. ``ModelMemory/total`` includes them, so
+subtract them from a ticket that should cover only resident weights.
+``ModelMemory/paged`` is the part of those tables paged in when measured.
+
 Summing `nbytes` across the parameter arrays gives a similar number from array metadata alone,
 but it can count a shared buffer more than once and misses on-demand components:
 
@@ -126,8 +131,19 @@ memory.
 ## Estimating KV cache and attention workspace
 
 Inference tickets are typically driven by **KV cache** (persistent) plus **prefill workspace**
-(transient). Dense models are straightforward; MoE and hybrid models (like Qwen3-Next with
-full-attention + linear/SSM layers) need a layer-by-layer sum using config values.
+(transient). The cache is the model's own: `container.estimator(parameters:)` measures what the
+model's caches will hold, layer by layer, so the ticket can follow sliding windows, recurrent
+state, and cache quantization instead of a hand-written formula.
+
+```swift
+let estimator = try await container.estimator(parameters: parameters)
+// The peak includes the full-precision copy a compressed cache holds while it converts.
+let kvBytes = estimator.cache.peakBytes(tokens: contextLength)
+```
+
+Dense, hybrid, and mixture-of-experts models need different sums per layer, which is what the
+estimator accounts for. The formulas below remain useful to size the transient part, and to
+cross-check an estimate.
 
 ### Dense full-attention KV cache
 

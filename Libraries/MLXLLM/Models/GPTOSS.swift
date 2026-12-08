@@ -267,7 +267,8 @@ class AttentionBlock: Module {
                 mask: mask,
                 groupSize: qcache.groupSize,
                 bits: qcache.bits,
-                mode: qcache.mode
+                mode: qcache.mode,
+                sinks: sinks
             )
 
             return oProj(vHat.swappedAxes(1, 2).reshaped(B, L, -1))
@@ -470,6 +471,7 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
     public let modelType: String
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let model: GPTOSSModelInner
     private let configuration: GPTOSSConfiguration
     @ModuleInfo(key: "lm_head") var lmHead: Linear
@@ -555,7 +557,7 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: configuration.slidingWindow,
-                usesSlidingWindow: layerType != "full_attention")
+                usesSlidingWindow: layerType != "full_attention", start: .deferred)
         }
     }
 }
